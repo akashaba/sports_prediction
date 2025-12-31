@@ -1,0 +1,137 @@
+# Cloud Run Optimized Dockerfile
+# Runs Spring Boot backend + nginx frontend
+# Connects to external Cloud SQL PostgreSQL
+
+# Stage 1: Build the frontend
+FROM node:20-alpine AS frontend-build
+WORKDIR /app
+COPY frontend/package*.json ./
+RUN npm ci
+COPY frontend/ .
+RUN npm run build
+
+# Stage 2: Build the backend
+FROM maven:3.9-eclipse-temurin-17-alpine AS backend-build
+WORKDIR /app
+COPY backend/pom.xml .
+# Download dependencies first (better caching)
+RUN mvn dependency:go-offline -B
+COPY backend/src ./src
+RUN mvn clean package -DskipTests
+
+# Stage 3: Final runtime image
+FROM eclipse-temurin:17-jre-alpine
+
+# Install nginx and supervisor
+RUN apk add --no-cache nginx supervisor curl
+
+# Create necessary directories
+RUN mkdir -p /var/log/supervisor /run/nginx /app
+
+# Copy backend JAR
+WORKDIR /app
+COPY --from=backend-build /app/target/*.jar app.jar
+
+# Copy frontend build to nginx
+COPY --from=frontend-build /app/dist /usr/share/nginx/html
+
+# Configure nginx
+RUN cat > /etc/nginx/http.d/default.conf << 'EOF'
+server {
+    listen 8081;
+    server_name _;
+    root /usr/share/nginx/html;
+    index index.html;
+
+    # Gzip compression
+    gzip on;
+    gzip_types text/plain text/css application/json application/javascript text/xml application/xml text/javascript;
+    gzip_min_length 1000;
+
+    # API proxy to backend
+    location /api/ {
+        proxy_pass http://127.0.0.1:8080/api/;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        client_max_body_size 10M;
+        proxy_connect_timeout 60s;
+        proxy_send_timeout 60s;
+        proxy_read_timeout 60s;
+    }
+
+    # SPA routing
+    location / {
+        try_files $uri $uri/ /index.html;
+    }
+
+    # Health check
+    location /health {
+        access_log off;
+        return 200 "OK";
+        add_header Content-Type text/plain;
+    }
+}
+EOF
+
+# Configure supervisord
+RUN cat > /etc/supervisord.conf << 'EOF'
+[supervisord]
+nodaemon=true
+user=root
+logfile=/var/log/supervisor/supervisord.log
+pidfile=/var/run/supervisord.pid
+loglevel=info
+
+[program:backend]
+command=java -Xmx512m -Dlogging.level.root=INFO -Dlogging.level.com.sportspred=DEBUG -jar /app/app.jar
+directory=/app
+autostart=true
+autorestart=true
+priority=1
+startsecs=10
+stdout_logfile=/dev/stdout
+stdout_logfile_maxbytes=0
+stderr_logfile=/dev/stderr
+stderr_logfile_maxbytes=0
+
+[program:nginx]
+command=/usr/sbin/nginx -g "daemon off;"
+autostart=true
+autorestart=true
+priority=2
+stdout_logfile=/dev/stdout
+stdout_logfile_maxbytes=0
+stderr_logfile=/dev/stderr
+stderr_logfile_maxbytes=0
+EOF
+
+# Cloud Run uses PORT env variable (default 8080, but nginx on 8081)
+# We'll use a startup script to handle the port
+RUN printf '#!/bin/sh\n\
+set -e\n\
+\n\
+# Cloud Run sets PORT env var, default to 8081 for nginx\n\
+export NGINX_PORT=${PORT:-8081}\n\
+\n\
+# Update nginx to listen on the correct port\n\
+sed -i "s/listen 8081/listen ${NGINX_PORT}/" /etc/nginx/http.d/default.conf\n\
+\n\
+echo "Starting Sports Prediction App..."\n\
+echo "Backend: http://localhost:8080"\n\
+echo "Frontend (nginx): http://localhost:${NGINX_PORT}"\n\
+\n\
+exec /usr/bin/supervisord -c /etc/supervisord.conf\n\
+' > /app/start.sh && chmod +x /app/start.sh
+
+# Expose port (Cloud Run will set PORT env var)
+EXPOSE 8080
+
+# Health check
+HEALTHCHECK --interval=30s --timeout=10s --start-period=45s --retries=3 \
+    CMD curl -f http://localhost:8080/api/health || curl -f http://localhost:${PORT:-8081}/health || exit 1
+
+# Start the application
+CMD ["/app/start.sh"]

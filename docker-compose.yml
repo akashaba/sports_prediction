@@ -1,0 +1,60 @@
+services:
+  # PostgreSQL Database
+  postgres:
+    image: postgres:16-alpine
+    container_name: sportspred-db
+    environment:
+      POSTGRES_DB: sportspred
+      POSTGRES_USER: sportspred
+      POSTGRES_PASSWORD: sportspred123
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U sportspred -d sportspred"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - sportspred-network
+
+  # Spring Boot Backend
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: sportspred-backend
+    environment:
+      SPRING_PROFILES_ACTIVE: docker
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/sportspred
+      SPRING_DATASOURCE_USERNAME: sportspred
+      SPRING_DATASOURCE_PASSWORD: sportspred123
+      JWT_SECRET: mySecretKeyForJWTTokenGenerationThatIsAtLeast256BitsLong123456
+    ports:
+      - "8080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - sportspred-network
+
+  # Nginx serving React Frontend
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: sportspred-frontend
+    ports:
+      - "3000:80"
+    depends_on:
+      - backend
+    networks:
+      - sportspred-network
+
+volumes:
+  postgres_data:
+
+networks:
+  sportspred-network:
+    driver: bridge

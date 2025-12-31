@@ -1,0 +1,27 @@
+# Docker Compose for Combined Single-Container Deployment
+# Use this for simplified deployment where all services run in one container
+
+services:
+  sportspred-app:
+    build:
+      context: .
+      dockerfile: Dockerfile.combined
+    container_name: sportspred-combined
+    ports:
+      - "3000:80"
+    environment:
+      - JWT_SECRET=${JWT_SECRET:-your-production-secret-key-min-256-bits-long-change-me}
+    volumes:
+      # Persist PostgreSQL data
+      - sportspred-data:/var/lib/postgresql/14/main
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost/"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+
+volumes:
+  sportspred-data:
+    driver: local
